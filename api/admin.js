@@ -2,6 +2,7 @@ const { getServiceClient } = require('./_supabase');
 const { parseScheduleText } = require('./_schedule');
 const attempts = new Map();
 const crypto = require('crypto');
+const { readSlotCapacity, capacityError } = require('./_capacity');
 function attemptKey(req, slug) { return `${req.headers['x-forwarded-for'] || 'unknown'}:${slug || ''}`; }
 function isBlocked(key) { const item = attempts.get(key); return Boolean(item && item.until > Date.now() && item.count >= 10); }
 function recordFailure(key) { const item = attempts.get(key); attempts.set(key, item && item.until > Date.now() ? { ...item, count: item.count + 1 } : { count: 1, until: Date.now() + 60000 }); }
@@ -108,26 +109,34 @@ module.exports = async function handler(req, res) {
     const { data: row, error: e1 } = await supabase.from('results').select('lesson_slot_id,status').eq('id', id).eq('tenant_id', tenant.id).single();
     if (e1) return res.status(404).json({ error: 'התוצאה לא נמצאה' });
     if (row.status === 'נמחק') return res.status(200).json({ ok: true });
-    const { error: e2 } = await supabase.from('results').update({ status: 'נמחק' }).eq('id', id).eq('tenant_id', tenant.id);
+    const { data: deleted, error: e2 } = await supabase.from('results').update({ status: 'נמחק' }).eq('id', id).eq('tenant_id', tenant.id).neq('status', 'נמחק').select('id').maybeSingle();
     if (e2) return res.status(500).json({ error: e2.message });
+    if (!deleted) return res.status(200).json({ ok: true });
     if (row.lesson_slot_id) { const { error: releaseError } = await supabase.rpc('release_slot', { p_tenant_id: tenant.id, p_slot: row.lesson_slot_id }); if (releaseError) return res.status(500).json({ error: 'לא הצלחנו לעדכן את תפוסת הקבוצה' }); }
     return res.status(200).json({ ok: true });
   }
   if (action === 'restore') {
     const { data: row, error: findError } = await supabase.from('results').select('lesson_slot_id,status,data').eq('id', id).eq('tenant_id', tenant.id).single();
     if (findError || !row) return res.status(404).json({ error: 'התוצאה לא נמצאה' });
+    // Retrying restoration of an active student must not reserve another seat.
+    if (row.status !== 'נמחק') return res.status(200).json({ ok: true });
     let restoredSlot = row.lesson_slot_id;
     if (restoredSlot) {
-      const { data: target } = await supabase.from('lesson_slots').select('booked_count,capacity').eq('tenant_id', tenant.id).eq('id', restoredSlot).single();
-      if (!target || target.booked_count >= target.capacity) restoredSlot = null;
+      const target = await readSlotCapacity(supabase, tenant, restoredSlot);
+      if (target.error) return res.status(503).json({ error: target.error });
+      if (!target.in_sync) return res.status(409).json(capacityError(target));
+      if (target.booked_count >= target.capacity) restoredSlot = null;
       else {
         const { data: claimed, error: claimError } = await supabase.from('lesson_slots').update({ booked_count: target.booked_count + 1 }).eq('tenant_id', tenant.id).eq('id', restoredSlot).eq('booked_count', target.booked_count).select('id').maybeSingle();
         if (claimError || !claimed) restoredSlot = null;
       }
     }
     const data = { ...(row.data || {}), status: 'פעיל', slot: restoredSlot };
-    const { error } = await supabase.from('results').update({ status: 'פעיל', lesson_slot_id: restoredSlot, data }).eq('id', id).eq('tenant_id', tenant.id);
-    if (error) return res.status(400).json({ error: error.message });
+    const { data: restored, error } = await supabase.from('results').update({ status: 'פעיל', lesson_slot_id: restoredSlot, data }).eq('id', id).eq('tenant_id', tenant.id).eq('status', 'נמחק').select('id').maybeSingle();
+    if (error || !restored) {
+      if (restoredSlot) await supabase.rpc('release_slot', { p_tenant_id: tenant.id, p_slot: restoredSlot });
+      return res.status(error ? 400 : 409).json({ error: error?.message || 'הרישום השתנה בינתיים. רעננו את הדף ונסו שוב.' });
+    }
     return res.status(200).json({ ok: true });
   }
   if (action === 'move' || action === 'unassign') {
@@ -137,13 +146,22 @@ module.exports = async function handler(req, res) {
     const destinationLevel = destination == null ? null : Object.entries(tenant.schedule || {})
       .find(([, lessons]) => Array.isArray(lessons) && lessons.some((lesson) => lesson[0] === destination))?.[0];
     if (destination && !destinationLevel) return res.status(400).json({ error: 'המועד שנבחר אינו קיים במערכת השעות' });
+    // Saving the current group again must not release its existing place.
+    if ((destination || null) === (row.lesson_slot_id || null)) return res.status(200).json({ ok: true });
     let claimedDestination = false;
     if (destination && destination !== row.lesson_slot_id) {
-      const { data: target } = await supabase.from('lesson_slots').select('booked_count,capacity').eq('tenant_id', tenant.id).eq('id', destination).single();
-      if (!target) return res.status(400).json({ error: 'המועד שנבחר אינו קיים' });
-      if (target.booked_count >= target.capacity) return res.status(409).json({ error: 'הקבוצה שנבחרה מלאה' });
+      const target = await readSlotCapacity(supabase, tenant, destination);
+      if (target.error) return res.status(503).json({ error: target.error });
+      if (!target.in_sync || target.actual_count >= target.capacity) return res.status(409).json(capacityError(target));
       const { data: claimed, error: claimError } = await supabase.from('lesson_slots').update({ booked_count: target.booked_count + 1 }).eq('tenant_id', tenant.id).eq('id', destination).eq('booked_count', target.booked_count).select('id').maybeSingle();
-      if (claimError || !claimed) return res.status(409).json({ error: 'הקבוצה התמלאה בזמן ההעברה' });
+      if (claimError) return res.status(503).json({ error: 'לא ניתן לבדוק ולשמור את תפוסת הקבוצה כרגע. נסו שוב.' });
+      if (!claimed) {
+        const current = await readSlotCapacity(supabase, tenant, destination);
+        if (current.error) return res.status(503).json({ error: current.error });
+        return res.status(409).json(current.actual_count >= current.capacity || !current.in_sync
+          ? capacityError(current)
+          : { error: 'השיבוץ השתנה בינתיים. רעננו את הדף ונסו שוב.', ...current });
+      }
       claimedDestination = true;
     }
     const data = { ...(row.data || {}), slot: destination, level: destinationLevel ? Number(destinationLevel) : null, waitlist: false };
@@ -175,4 +193,3 @@ module.exports = async function handler(req, res) {
   }
   return res.status(400).json({ error: 'פעולה לא מוכרת' });
 };
-
